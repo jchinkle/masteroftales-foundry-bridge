@@ -502,9 +502,22 @@ export interface SceneLike {
   flags?: Record<string, unknown> | null;
   notes?: unknown;
   drawings?: unknown;
+  /**
+   * v14+: the scene's Levels, an embedded collection. Absent on v13. Where the
+   * picture actually lives from v14 on: see `sceneLevelData`.
+   */
+  levels?: unknown;
+  /** v14+: the id of the level a client opens the scene on, when the scene says. */
+  initialLevel?: unknown;
   update(data: Record<string, unknown>): unknown;
   createEmbeddedDocuments(embeddedName: string, data: Record<string, unknown>[]): unknown;
   deleteEmbeddedDocuments(embeddedName: string, ids: string[]): unknown;
+}
+
+/** A v14 `Level`, as this module touches it: it only ever updates one. */
+export interface LevelLike {
+  id?: string | null;
+  update(data: Record<string, unknown>): unknown;
 }
 
 /** A `JournalEntry`, as the pin entries use it. */
@@ -533,6 +546,12 @@ export interface SceneApi {
   gridTypes: GridTypes;
   levels: OwnershipLevels;
   pageFormats: { MARKDOWN: number };
+  /**
+   * Whether this Foundry has Scene Levels (v14+), answered by whether a `Level`
+   * document class was found. When it has, the picture is written onto the
+   * scene's level rather than the deprecated `Scene#background`.
+   */
+  sceneLevels: boolean;
 }
 
 /**
@@ -542,6 +561,9 @@ export interface SceneApi {
  * `resolveImagePopout`: on v13 both spellings exist and the bare global is a
  * deprecated alias, so the namespace is asked first and the version question is
  * answered by *where the class was found* rather than by parsing `game.version`.
+ * The generation question this command asks, "does this Foundry put a scene's
+ * picture on a Level", is answered the same way: by whether
+ * `foundry.documents.Level` exists, a class v14 introduced.
  */
 export function resolveSceneApi(scope: unknown): SceneApi | null {
   if (!scope || typeof scope !== "object") return null;
@@ -568,6 +590,7 @@ export function resolveSceneApi(scope: unknown): SceneApi | null {
     gridTypes: numbersOf(constants?.GRID_TYPES, DEFAULT_GRID_TYPES),
     levels: numbersOf(constants?.DOCUMENT_OWNERSHIP_LEVELS, DEFAULT_OWNERSHIP_LEVELS),
     pageFormats: numbersOf(constants?.JOURNAL_ENTRY_PAGE_FORMATS, { MARKDOWN: 2 }),
+    sceneLevels: typeof documents?.Level === "function",
   };
 }
 
@@ -649,24 +672,86 @@ export function gridOffset(origin: number, size: number): number {
  * see rule 1 in the header. The grid is square when MoT sent one and gridless
  * when it did not, because a scene with a guessed grid is a scene where a token
  * that should move one square moves somewhere near one square.
+ *
+ * **`padding: 0`, on every generation.** Every note and drawing below is placed
+ * in the picture's own pixels, and Foundry's canvas coordinates include the
+ * padding around the scene rectangle. Foundry's default of 0.25 put every pin a
+ * quarter of a map up and to the left of its landmark; with no padding, image
+ * pixels and canvas pixels are the same numbers.
+ *
+ * **On a Foundry with Scene Levels (v14+) there is no `background` here.**
+ * `Scene#background` is deprecated there and a value written to it never
+ * reaches the level the canvas draws, so the picture goes onto the level
+ * instead (`sceneLevelData`, written by `writeScene`). v13 keeps the field
+ * exactly as it always had it.
  */
 export function sceneCanvasData(plan: ScenePlan, backgroundPath: string, api: SceneApi): Record<string, unknown> {
   const grid = plan.grid;
+  const background = api.sceneLevels ? {} : { background: backgroundOf(plan, backgroundPath) };
 
   return {
     name: plan.title,
     width: plan.width,
     height: plan.height,
-    background: {
-      src: backgroundPath,
-      offsetX: grid ? gridOffset(grid.originX, grid.size) : 0,
-      offsetY: grid ? gridOffset(grid.originY, grid.size) : 0,
-    },
+    padding: 0,
+    ...background,
     grid: grid
       ? { type: api.gridTypes.SQUARE, size: grid.size, distance: grid.distance, units: grid.units }
       : { type: api.gridTypes.GRIDLESS, size: DEFAULT_GRIDLESS_SIZE },
     flags: sceneFlags(plan.mapId),
   };
+}
+
+/** v13's `Scene#background`: the picture, shifted so the grids line up. */
+function backgroundOf(plan: ScenePlan, backgroundPath: string): Record<string, unknown> {
+  const grid = plan.grid;
+  return {
+    src: backgroundPath,
+    offsetX: grid ? gridOffset(grid.originX, grid.size) : 0,
+    offsetY: grid ? gridOffset(grid.originY, grid.size) : 0,
+  };
+}
+
+/**
+ * The `level.update` argument for v14+: the same picture and the same grid
+ * shift as v13's `background`, split the way v14 splits it. The file lives on
+ * `Level#background`; the placement (`offsetX`/`offsetY`, beside anchor, fit
+ * and scale) lives on `Level#textures`, which is what Foundry's own deprecation
+ * of `Scene#background` points at.
+ *
+ * Dotted keys, so the update touches exactly these three fields and leaves a
+ * level's tint, colour, foreground and everything else the keeper set alone.
+ */
+export function sceneLevelData(plan: ScenePlan, backgroundPath: string): Record<string, unknown> {
+  const grid = plan.grid;
+  return {
+    "background.src": backgroundPath,
+    "textures.offsetX": grid ? gridOffset(grid.originX, grid.size) : 0,
+    "textures.offsetY": grid ? gridOffset(grid.originY, grid.size) : 0,
+  };
+}
+
+/**
+ * The level a scene's picture belongs on: the one the scene opens on when it
+ * names one, else its first. Null on a v13 scene, which has no levels at all.
+ *
+ * Only ever one level. A keeper who added a cellar and an attic to the scene
+ * by hand keeps whatever pictures they gave those.
+ */
+export function initialLevel(scene: SceneLike): LevelLike | null {
+  const levels = values<LevelLike>(scene.levels).filter((level) => typeof level?.update === "function");
+  if (levels.length === 0) return null;
+
+  const named = scene.initialLevel;
+  // An id on v14 as far as we know; a document is read for its id in case a
+  // later release hands one back instead.
+  const namedId = typeof named === "string" ? named : (named as LevelLike | null | undefined)?.id;
+  if (typeof namedId === "string" && namedId !== "") {
+    const match = levels.find((level) => level.id === namedId);
+    if (match) return match;
+  }
+
+  return levels[0] ?? null;
 }
 
 /**
@@ -1016,11 +1101,36 @@ export async function writeScene(
     await scene.update(canvas);
   }
 
+  await writeLevelBackground(scene, plan, backgroundPath, api, log);
   await replaceOwned(scene, plan, log);
   await writeNotes(scene, plan, api, world, log);
   await writeDrawings(scene, plan, log);
 
   return outcome;
+}
+
+/**
+ * v14+: the picture onto the scene's level, on create and on update alike.
+ *
+ * Asked of the scene as well as of the API: a scene that carries levels gets
+ * its picture there even if the `Level` class was not where this module looked,
+ * because a grey map is the failure this exists to prevent. A v13 scene has no
+ * levels and nothing happens here.
+ */
+async function writeLevelBackground(
+  scene: SceneLike,
+  plan: ScenePlan,
+  backgroundPath: string,
+  api: SceneApi,
+  log?: CommandLog,
+): Promise<void> {
+  const level = initialLevel(scene);
+  if (!level) {
+    if (api.sceneLevels) log?.warn?.("[masteroftales-bridge] this scene has no level to hang the map background on");
+    return;
+  }
+
+  await level.update(sceneLevelData(plan, backgroundPath));
 }
 
 /** Rule 3, executed: our own notes and drawings go, everything else stays. */

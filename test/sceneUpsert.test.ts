@@ -7,6 +7,7 @@ import {
   findScene,
   gridOffset,
   noteData,
+  initialLevel,
   ownedEmbeddedIds,
   pinEntryData,
   pinOwnership,
@@ -18,6 +19,7 @@ import {
   scenePath,
   sceneCanvasData,
   sceneFlags,
+  sceneLevelData,
   textDrawingData,
   uploadBackground,
   writeScene,
@@ -28,7 +30,7 @@ import { MODULE_ID } from "../src/protocol/version.js";
 import { sceneBackgroundPath } from "../src/settings.js";
 import { createLog, fakePicker, FakeFolder, flushMicrotasks, PNG_BYTES } from "./stubs.js";
 import type { FakeSceneWorld } from "./sceneStubs.js";
-import { createSceneWorld, FakeScene } from "./sceneStubs.js";
+import { createSceneWorld, FakeLevel, FakeScene, stampedScene } from "./sceneStubs.js";
 
 /** A `scene.upsert` payload as MoT broadcasts one. */
 function payload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -80,6 +82,12 @@ function plan(overrides: Partial<ScenePlan> = {}): ScenePlan {
 function apiOf(world: FakeSceneWorld): SceneApi {
   const api = resolveSceneApi(world.v13Scope);
   if (!api) throw new Error("the stub scope did not resolve");
+  return api;
+}
+
+function v14ApiOf(world: FakeSceneWorld): SceneApi {
+  const api = resolveSceneApi(world.v14Scope);
+  if (!api) throw new Error("the v14 stub scope did not resolve");
   return api;
 }
 
@@ -228,6 +236,26 @@ describe("sceneCanvasData", () => {
     });
     expect(data.grid).toEqual({ type: 1, size: 100, distance: 5, units: "ft" });
     expect(data.flags).toEqual({ [MODULE_ID]: { origin: ORIGIN_MOT, mapId: "map-42" } });
+  });
+
+  // Notes and drawings are placed in image pixels; Foundry's default padding of
+  // 0.25 would put every one of them up and to the left of its landmark.
+  it("asks for no padding, on v13 and v14 alike", () => {
+    const world = createSceneWorld();
+
+    expect(sceneCanvasData(plan(), "masteroftales-scenes/map-42.png", apiOf(world)).padding).toBe(0);
+    expect(sceneCanvasData(plan(), "masteroftales-scenes/map-42.png", v14ApiOf(world)).padding).toBe(0);
+  });
+
+  // v14 deprecated Scene#background, and a value written there never reaches
+  // the level the canvas draws: the picture goes onto the level instead.
+  it("leaves the deprecated scene background out on a Foundry with Scene Levels", () => {
+    const world = createSceneWorld();
+    const data = sceneCanvasData(plan(), "masteroftales-scenes/map-42.png", v14ApiOf(world));
+
+    expect(data).not.toHaveProperty("background");
+    expect(data.width).toBe(4096);
+    expect(data.grid).toEqual({ type: 1, size: 100, distance: 5, units: "ft" });
   });
 
   // A gridless scene still carries a size: it is what the ruler is built on, and
@@ -498,6 +526,126 @@ describe("writeScene", () => {
   });
 });
 
+// ------------------------------------------------------------ v14 scene levels
+
+describe("sceneLevelData", () => {
+  it("splits the picture and its grid shift the way v14 does: file on background, shift on textures", () => {
+    expect(sceneLevelData(plan(), "masteroftales-scenes/map-42.png")).toEqual({
+      "background.src": "masteroftales-scenes/map-42.png",
+      "textures.offsetX": -12,
+      "textures.offsetY": -40,
+    });
+  });
+
+  it("shifts nothing on a gridless map", () => {
+    expect(sceneLevelData(plan({ grid: null }), "masteroftales-scenes/map-42.png")).toEqual({
+      "background.src": "masteroftales-scenes/map-42.png",
+      "textures.offsetX": 0,
+      "textures.offsetY": 0,
+    });
+  });
+});
+
+describe("initialLevel", () => {
+  it("is null on a v13 scene, which has no levels", () => {
+    expect(initialLevel(new FakeScene("scene-1"))).toBeNull();
+  });
+
+  it("takes the level the scene opens on, else the first", () => {
+    const ground = new FakeLevel("ground");
+    const attic = new FakeLevel("attic");
+    const scene = new FakeScene("scene-1", {}, [ground, attic]);
+
+    expect(initialLevel(scene)).toBe(ground);
+
+    scene.initialLevel = "attic";
+    expect(initialLevel(scene)).toBe(attic);
+
+    scene.initialLevel = "gone";
+    expect(initialLevel(scene)).toBe(ground);
+  });
+});
+
+describe("writeScene on each generation", () => {
+  const backgroundPath = "masteroftales-scenes/map-42.png";
+
+  it("v13 create: the picture rides on Scene#background, with no padding", async () => {
+    const world = createSceneWorld();
+
+    await writeScene(plan(), backgroundPath, apiOf(world), world.world);
+
+    expect(world.createdScenes[0]).toMatchObject({
+      padding: 0,
+      background: { src: backgroundPath, offsetX: -12, offsetY: -40 },
+    });
+    expect(world.scenes.contents[0]!.levels).toBeUndefined();
+  });
+
+  it("v13 update: the same, written over the scene it made before", async () => {
+    const world = createSceneWorld({ scenes: [stampedScene("scene-old", "map-42")] });
+
+    const outcome = await writeScene(plan(), backgroundPath, apiOf(world), world.world);
+
+    expect(outcome).toBe("updated");
+    expect(world.scenes.contents[0]!.updates[0]).toMatchObject({
+      padding: 0,
+      background: { src: backgroundPath, offsetX: -12, offsetY: -40 },
+    });
+  });
+
+  it("v14 create: the picture lands on the new scene's level, not on the scene", async () => {
+    const world = createSceneWorld({ levelsOnCreate: true });
+
+    const outcome = await writeScene(plan(), backgroundPath, v14ApiOf(world), world.world);
+
+    expect(outcome).toBe("created");
+    expect(world.createdScenes[0]).toMatchObject({ padding: 0 });
+    expect(world.createdScenes[0]).not.toHaveProperty("background");
+
+    const level = world.scenes.contents[0]!.levels!.contents[0]!;
+    expect(level.background.src).toBe(backgroundPath);
+    expect(level.textures.offsetX).toBe(-12);
+    expect(level.textures.offsetY).toBe(-40);
+    // Only the three fields this module owns: the level's tint and colour stay.
+    expect(level.background.tint).toBe("#ffffff");
+    expect(level.updates).toHaveLength(1);
+  });
+
+  it("v14 update: the picture is rewritten on the level of the scene it made before", async () => {
+    const level = new FakeLevel("level-old");
+    level.background.src = "masteroftales-scenes/map-42.webp";
+    const world = createSceneWorld({ scenes: [stampedScene("scene-old", "map-42", [level])] });
+
+    const outcome = await writeScene(plan(), backgroundPath, v14ApiOf(world), world.world);
+
+    expect(outcome).toBe("updated");
+    const update = world.scenes.contents[0]!.updates[0]!;
+    expect(update).toMatchObject({ padding: 0 });
+    expect(update).not.toHaveProperty("background");
+    expect(level.background.src).toBe(backgroundPath);
+    expect(level.textures).toMatchObject({ offsetX: -12, offsetY: -40 });
+  });
+
+  // A scene carrying levels gets its picture there even when the Level class was
+  // not found: a grey map is the failure this exists to prevent.
+  it("still writes the level when the scene has one and the API did not say so", async () => {
+    const world = createSceneWorld({ levelsOnCreate: true });
+
+    await writeScene(plan(), backgroundPath, apiOf(world), world.world);
+
+    expect(world.scenes.contents[0]!.levels!.contents[0]!.background.src).toBe(backgroundPath);
+  });
+
+  it("says so, and writes nothing to a level, when a v14 scene came back with none", async () => {
+    const world = createSceneWorld({ scenes: [stampedScene("scene-old", "map-42", [])] });
+    const log = createLog();
+
+    await writeScene(plan(), backgroundPath, v14ApiOf(world), world.world, log);
+
+    expect(log.lines.warn.join(" ")).toContain("no level");
+  });
+});
+
 // ------------------------------------------------------------- the resolution
 
 describe("resolveSceneApi", () => {
@@ -506,6 +654,14 @@ describe("resolveSceneApi", () => {
 
     expect(resolveSceneApi(world.v13Scope)).not.toBeNull();
     expect(world.decoyed).toEqual([]);
+  });
+
+  it("answers the Scene Levels question by whether the Level class is there", () => {
+    const world = createSceneWorld();
+
+    expect(resolveSceneApi(world.v13Scope)?.sceneLevels).toBe(false);
+    expect(resolveSceneApi(world.v14Scope)?.sceneLevels).toBe(true);
+    expect(resolveSceneApi(world.legacyScope)?.sceneLevels).toBe(false);
   });
 
   it("still works on a Foundry with only the bare globals", () => {

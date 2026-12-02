@@ -40,6 +40,32 @@ export interface FakeEmbedded {
   [key: string]: unknown;
 }
 
+/**
+ * A v14 `Level`: the one embedded document whose `background.src` the canvas
+ * actually draws from v14 on. Applies dotted-key updates the way Foundry's own
+ * `update` expands them, so a test reads the resulting value rather than the
+ * spelling of the call.
+ */
+export class FakeLevel {
+  /** Every `update`, exactly as it arrived. */
+  readonly updates: Record<string, unknown>[] = [];
+  background: Record<string, unknown> = { src: null, tint: "#ffffff", color: "#999999" };
+  textures: Record<string, unknown> = { anchorX: 0.5, anchorY: 0.5, offsetX: 0, offsetY: 0, fit: "fill" };
+
+  constructor(readonly id: string) {}
+
+  update(data: Record<string, unknown>): Promise<unknown> {
+    this.updates.push(data);
+    for (const [key, value] of Object.entries(data)) {
+      const [head, tail] = key.split(".", 2);
+      if (tail === undefined) continue;
+      if (head === "background") this.background[tail] = value;
+      if (head === "textures") this.textures[tail] = value;
+    }
+    return Promise.resolve(this);
+  }
+}
+
 /** A `Scene`, with the two embedded collections this module writes into. */
 export class FakeScene {
   name: string | null = null;
@@ -61,10 +87,27 @@ export class FakeScene {
    */
   activated = false;
 
+  /**
+   * v14+ only: the scene's levels. Undefined on a v13 scene, which is exactly
+   * how a v13 scene reads: there is no such collection at all.
+   */
+  levels?: FakeCollection<FakeLevel>;
+  /** v14+ only: the id of the level the scene opens on. */
+  initialLevel?: string;
+
+  /** Every top-level key any create or update ever carried, for the padding and deprecation tests. */
+  readonly writes: Record<string, unknown>[] = [];
+
   constructor(
     readonly id: string,
     data: Record<string, unknown> = {},
+    levels?: FakeLevel[],
   ) {
+    if (levels) {
+      this.levels = new FakeCollection(levels);
+      this.initialLevel = levels[0]?.id;
+    }
+    this.writes.push(data);
     this.apply(data);
   }
 
@@ -78,6 +121,7 @@ export class FakeScene {
 
   update(data: Record<string, unknown>): Promise<unknown> {
     this.updates.push(data);
+    this.writes.push(data);
     if (data.active === true) this.activated = true;
     this.apply(data);
     return Promise.resolve(this);
@@ -120,11 +164,18 @@ export interface FakeSceneWorldOptions {
   folders?: FakeFolder[];
   /** Make `Scene.create` resolve to null, the way a refused create does. */
   createReturnsNull?: boolean;
+  /**
+   * Make `Scene.create` answer a v14 scene: one with a levels collection holding
+   * the single default level Foundry gives every new scene.
+   */
+  levelsOnCreate?: boolean;
 }
 
 export interface FakeSceneWorld {
-  /** A v13/v14 scope: the classes live under `foundry.documents…`. */
+  /** A v13 scope: the classes live under `foundry.documents…`. */
   v13Scope: Record<string, unknown>;
+  /** A v14 scope: the v13 one, plus the `Level` document class v14 introduced. */
+  v14Scope: Record<string, unknown>;
   /** A v12-era scope: bare globals only. */
   legacyScope: Record<string, unknown>;
   /** `game.scenes`, `game.journal` and `game.folders`, as the handler reads them. */
@@ -158,7 +209,11 @@ export function createSceneWorld(options: FakeSceneWorldOptions = {}): FakeScene
   Scene.create = (data: Record<string, unknown>): Promise<unknown> => {
     createdScenes.push(data);
     if (options.createReturnsNull) return Promise.resolve(null);
-    const scene = new FakeScene(nextId("scene"), data);
+    const scene = new FakeScene(
+      nextId("scene"),
+      data,
+      options.levelsOnCreate ? [new FakeLevel(nextId("level"))] : undefined,
+    );
     scenes.push(scene);
     return Promise.resolve(scene);
   };
@@ -182,6 +237,10 @@ export function createSceneWorld(options: FakeSceneWorldOptions = {}): FakeScene
     folders.push(folder);
     return Promise.resolve(folder);
   };
+
+  function Level(): void {
+    /* never constructed: only its presence is read */
+  }
 
   const decoy = (name: string, method: string): Record<string, unknown> => {
     const stub = (): void => undefined;
@@ -216,11 +275,18 @@ export function createSceneWorld(options: FakeSceneWorldOptions = {}): FakeScene
       Folder: decoy("Folder", "create"),
       CONST,
     },
+    v14Scope: {
+      foundry: { documents: { Scene, JournalEntry, Folder, Level }, CONST },
+      Scene: decoy("Scene", "create"),
+      JournalEntry: decoy("JournalEntry", "create"),
+      Folder: decoy("Folder", "create"),
+      CONST,
+    },
     legacyScope: { Scene, JournalEntry, Folder, CONST },
   };
 }
 
 /** A stamped scene, for the tests that start below the writer. */
-export function stampedScene(id: string, mapId: string): FakeScene {
-  return new FakeScene(id, { flags: { [MODULE_ID]: { origin: ORIGIN_MOT, mapId } } });
+export function stampedScene(id: string, mapId: string, levels?: FakeLevel[]): FakeScene {
+  return new FakeScene(id, { flags: { [MODULE_ID]: { origin: ORIGIN_MOT, mapId } } }, levels);
 }

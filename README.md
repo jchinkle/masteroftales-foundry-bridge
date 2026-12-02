@@ -169,7 +169,9 @@ connects *in* to your Foundry, and no port needs opening):
   made on first use, so the map keeps working with Master of Tales shut. If the map records
   the square it was drawn on, the scene arrives with a matching square grid, five feet to
   the square, and the picture nudged so your drawn lines sit under Foundry's. If it does not,
-  the scene is gridless, which is the honest answer for a hand-drawn continent. Pins become
+  the scene is gridless, which is the honest answer for a hand-drawn continent. The scene is
+  made with no padding around it, so every pin, label and road sits exactly on the spot it
+  marks; on Foundry v14 the picture is set on the scene's level. Pins become
   **notes** with a journal entry behind each, keeping the pin's own words and the name of the
   page it opens; a pin the keeper marked for their eyes only arrives as a note **only the GM
   can see**. The map's lettering and its roads and rivers arrive as drawings. Sending the
