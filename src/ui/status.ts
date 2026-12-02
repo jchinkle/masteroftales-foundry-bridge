@@ -202,6 +202,9 @@ export class StatusChip {
   color: var(--color-text-light-highlight, #f0f0e0);
   border-radius: 3px; background: rgba(0, 0, 0, 0.35);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  /* v14 collapses #players to 72px, which cut the label to "Loggin…";
+     size to the label instead, and only ellipsize a very long session name. */
+  width: max-content; max-width: 360px;
 }
 #${ELEMENT_ID}.floating {
   position: fixed; left: 8px; bottom: 8px; z-index: 70;
