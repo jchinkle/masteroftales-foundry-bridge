@@ -46,8 +46,9 @@ A small status chip appears near the player list:
 Clicking the chip re-runs the connection test.
 
 Only the **active GM's** browser does any of this. Foundry designates exactly one active GM
-even when two are logged in, so events are never sent twice, and players' clients do
-nothing at all.
+even when two are logged in, so events are never sent twice. A player's browser
+sends Master of Tales nothing. It opens the pictures you show it, and tells the GM's browser
+which opened hidden rooms its own character can see.
 
 ## What data flows where
 
@@ -67,6 +68,11 @@ first):
   system publishes them, and coin changing hands.
 - **Scenes** — the party arriving somewhere new, which is what the log's chapter headings
   are made of.
+- **Hidden rooms found**: on a map from Master of Tales with hidden rooms, which Foundry user's
+  character has seen which of them, once you have opened the secret door. Only the room's id
+  and the user's id are sent, whether or not a session is live. A scene without token vision
+  counts everyone who is looking at it. A secret door you open is sent too, as a line only you
+  can read in the session log. To stop either, use your world's settings in Master of Tales.
 - **Bridge identity** on each batch — your world id, Foundry version, game system and
   version, and this module's version. That is what lets the MoT panel say "last seen 3
   minutes ago, dnd5e 5.0.2".
@@ -178,8 +184,33 @@ connects *in* to your Foundry, and no port needs opening):
   same map again **updates the same scene in place**: replacing only the notes and drawings
   this module wrote, and leaving every wall, light, token and note you added exactly where
   they are. Foundry has no dashed lines on a drawing, so a dashed border arrives solid.
+  A map made by a
+  generator has a good deal of blank paper round it, and the scene **opens on the part your
+  players know**. If you set the scene's opening view yourself, it keeps yours.
   **Nothing is activated**: the scene appears in your sidebar and waits for you to switch to
   it when the party is ready.
+- **Walls, doors and hidden rooms**: a building, dungeon or cave made in Master of Tales
+  brings its own. Tokens stop at walls and shut doors. Barred doors are locked, a
+  portcullis is locked but can be seen through, and a window can be seen through from close
+  by. For sight and fog, turn on token vision for the scene and give the players' tokens
+  sight: this module never changes a scene's vision or lighting settings.
+  A room behind a **secret door** is not in the map's picture. It arrives as a hidden tile
+  that only the GM sees, and when the GM opens the secret door the room, its light and its
+  doors appear. That works with Master of Tales switched off, too. Shutting the door again
+  hides nothing, and players cannot work a secret door, even an open one.
+  **Where the hidden rooms are is not proof against a player who goes looking.** Foundry gives
+  every browser a scene's walls, hidden tiles and this module's notes on them, and a player who
+  opens the browser console on that scene can read the shape and place of a room they have not
+  found, as with any hidden thing in Foundry. This module adds no names, numbers or notes to them.
+  Walls are written **once**. Sending the same map again leaves them alone, so open doors
+  stay open and your changes stay made, and walls you add beside them are kept. If the scene
+  already had walls of yours and none of the map's, the map's are left out, and its hidden
+  rooms arrive as hidden tiles for you to unhide by hand. To start over, delete the scene and
+  send the map again. A map you **build again** in Master of Tales is a new map: it arrives
+  as a second scene, and the first stays as it was.
+  If a map's grid was changed since the last send, its picture moves to fit, and everything
+  this module put on it moves too. What you placed yourself does not, and you are told how
+  far the picture went.
 - **Encounters** — a fight you planned in Master of Tales, deployed a stage at a time.
   Pressing **Deploy** on a stage opens a small **token tray** on your screen listing that
   stage's monsters — three goblins, a bugbear — and you drag each one onto the map. *You*
@@ -254,7 +285,8 @@ it except the list of names already in it, which is how a second bugbear avoids 
 the first. `masteroftales-scenes/` holds map backgrounds, one image per map, named after the
 map's own id, and that one **is** overwritten each time you send the same map, on purpose:
 one map is one picture, and a growing pile of near-identical backgrounds would be litter
-rather than history. Every file is created by the GM's client through Foundry's own upload.
+rather than history. The pictures of a map's hidden rooms go in the same directory, one or
+two for each room, named after the room's own id. Every file is created by the GM's client through Foundry's own upload.
 No other file, anywhere on your machine, is written or read.
 
 Anything else MoT may send is ignored quietly: a server that has shipped a feature your

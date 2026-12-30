@@ -105,3 +105,8 @@ export function currencyKey(actorUuid: string, stamp: string | number): string {
 export function sceneActivatedKey(sceneUuid: string, stamp: string | number): string {
   return `${KEY_PREFIX}:scene:${sceneUuid}:${stamp}`;
 }
+
+/** `fvtt:door:<wallUuid>:opened`: a secret door is found once, however often it swings after that. */
+export function secretDoorKey(wallUuid: string): string {
+  return `${KEY_PREFIX}:door:${wallUuid}:opened`;
+}

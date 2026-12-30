@@ -33,6 +33,10 @@ declare global {
      * object has no such field and absent must read as "not online".
      */
     active?: boolean;
+    /** The id of the scene on that user's screen. */
+    viewedScene?: string | null;
+    /** v13.335+: asks that user's client a question registered in `CONFIG.queries`. */
+    query?(name: string, data: object, options?: { timeout?: number }): Promise<unknown>;
   }
 
   interface FoundryDieResult {
@@ -381,6 +385,20 @@ declare global {
     callAll(hook: string, ...args: unknown[]): boolean;
   }
 
+  /** The scene on this screen, and what this user sees of it. */
+  interface FoundryCanvas {
+    ready?: boolean;
+    scene?: FoundryScene | null;
+    visibility?: {
+      tokenVision?: boolean;
+      testVisibility?(point: { x: number; y: number }, options?: { tolerance?: number }): boolean;
+    } | null;
+    /** `visionSources` is a Collection: one per token this user sees through. */
+    effects?: { visionSources?: { size?: number } | null } | null;
+  }
+
+  const canvas: FoundryCanvas | undefined;
+  const CONFIG: { queries?: Record<string, (data: unknown, context?: { user?: FoundryUser }) => unknown> };
   const game: FoundryGame;
   const ui: FoundryUi;
   const Hooks: FoundryHooks;

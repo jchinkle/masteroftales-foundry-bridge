@@ -67,7 +67,7 @@ jobs:
       - name: Zip the module
         # Contents are rooted at the zip's top level, which is what Foundry
         # unpacks into Data/modules/masteroftales-bridge/.
-        run: zip -r module.zip module.json dist README.md LICENSE
+        run: zip -r module.zip module.json dist README.md CHANGELOG.md LICENSE
 
       - name: Publish the release
         env:

@@ -22,16 +22,36 @@ import { FakeCollection, FakeFolder, FakeJournalEntry } from "./stubs.js";
 let sequence = 0;
 const nextId = (prefix: string): string => `${prefix}${(sequence += 1)}`;
 
-/** The two kinds of embedded document this module ever writes. */
-export type EmbeddedName = "Note" | "Drawing";
+/** The kinds of embedded document this module ever writes. */
+const EMBEDDED_NAMES = ["Note", "Drawing", "Wall", "AmbientLight", "Tile"] as const;
+export type EmbeddedName = (typeof EMBEDDED_NAMES)[number];
 
-/** One bucket per embedded name, both always present. */
+/** One bucket per embedded name, all always present. */
 export type EmbeddedTable<T> = Record<EmbeddedName, T>;
 
-/** Whether a string off a test is one of the two names this fake knows. */
+const buckets = <T>(): EmbeddedTable<T[]> => ({ Note: [], Drawing: [], Wall: [], AmbientLight: [], Tile: [] });
+
+/** Whether a string off a test is one of the names this fake knows. */
 function embeddedName(value: string): EmbeddedName {
-  if (value !== "Note" && value !== "Drawing") throw new Error(`no such embedded document: ${value}`);
-  return value;
+  const name = EMBEDDED_NAMES.find((one) => one === value);
+  if (!name) throw new Error(`no such embedded document: ${value}`);
+  return name;
+}
+
+/** Foundry's update: dotted keys reach inside, and objects are merged, never replaced. */
+function merge(target: Record<string, unknown>, data: Record<string, unknown>): void {
+  for (const [path, value] of Object.entries(data)) {
+    const keys = path.split(".");
+    const last = keys.pop() as string;
+    let into = target;
+    for (const key of keys) into = (into[key] ??= {}) as Record<string, unknown>;
+
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      merge((into[last] ??= {}) as Record<string, unknown>, value as Record<string, unknown>);
+    } else {
+      into[last] = value;
+    }
+  }
 }
 
 export interface FakeEmbedded {
@@ -74,11 +94,15 @@ export class FakeScene {
   /** Every `update`, exactly as it arrived. */
   readonly updates: Record<string, unknown>[] = [];
   /** Every `createEmbeddedDocuments` argument list, by embedded name. */
-  readonly created: EmbeddedTable<Record<string, unknown>[]> = { Note: [], Drawing: [] };
+  readonly created: EmbeddedTable<Record<string, unknown>[]> = buckets();
   /** Every `deleteEmbeddedDocuments` id list, by embedded name. */
-  readonly deleted: EmbeddedTable<string[]> = { Note: [], Drawing: [] };
+  readonly deleted: EmbeddedTable<string[]> = buckets();
+  /** How many documents each create carried, for the lots. */
+  readonly lots: number[] = [];
+  /** Makes Foundry refuse a create of this kind, once this many have been made. */
+  refuse: { kind: EmbeddedName; after: number } | null = null;
   /** What is actually on the scene right now. */
-  embedded: EmbeddedTable<FakeEmbedded[]> = { Note: [], Drawing: [] };
+  embedded: EmbeddedTable<FakeEmbedded[]> = buckets();
 
   /**
    * Whether anything ever activated this scene. Must stay false: pulling the
@@ -92,6 +116,10 @@ export class FakeScene {
    * how a v13 scene reads: there is no such collection at all.
    */
   levels?: FakeCollection<FakeLevel>;
+  /** v13 only: the picture, and where it stands. */
+  background?: Record<string, unknown>;
+  /** Where a client opens it. Nulls until somebody says, as Foundry has it. */
+  initial: Record<string, unknown> = { x: null, y: null, scale: null };
   /** v14+ only: the id of the level the scene opens on. */
   initialLevel?: string;
 
@@ -119,6 +147,18 @@ export class FakeScene {
     return new FakeCollection(this.embedded.Drawing);
   }
 
+  get walls(): FakeCollection<FakeEmbedded> {
+    return new FakeCollection(this.embedded.Wall);
+  }
+
+  get lights(): FakeCollection<FakeEmbedded> {
+    return new FakeCollection(this.embedded.AmbientLight);
+  }
+
+  get tiles(): FakeCollection<FakeEmbedded> {
+    return new FakeCollection(this.embedded.Tile);
+  }
+
   update(data: Record<string, unknown>): Promise<unknown> {
     this.updates.push(data);
     this.writes.push(data);
@@ -129,13 +169,27 @@ export class FakeScene {
 
   createEmbeddedDocuments(name: string, data: Record<string, unknown>[]): Promise<unknown> {
     const kind = embeddedName(name);
+    if (this.refuse?.kind === kind && this.created[kind].length >= this.refuse.after) {
+      return Promise.reject(new Error("validation errors"));
+    }
 
+    this.lots.push(data.length);
     this.created[kind].push(...data);
     const documents = data.map(
-      (entry) => ({ ...entry, id: nextId(kind.toLowerCase()) }) as unknown as FakeEmbedded,
+      (entry) => ({ ...structuredClone(entry), id: nextId(kind.toLowerCase()), parent: this }) as unknown as FakeEmbedded,
     );
     this.embedded[kind].push(...documents);
     return Promise.resolve(documents);
+  }
+
+  updateEmbeddedDocuments(name: string, data: Record<string, unknown>[]): Promise<unknown> {
+    const kind = embeddedName(name);
+    for (const { _id, ...change } of data) {
+      const doc = this.embedded[kind].find((one) => one.id === _id);
+      if (!doc) return Promise.reject(new Error(`${kind} [${String(_id)}] does not exist`));
+      merge(doc, change);
+    }
+    return Promise.resolve(data);
   }
 
   deleteEmbeddedDocuments(name: string, ids: string[]): Promise<unknown> {
@@ -153,8 +207,11 @@ export class FakeScene {
 
   private apply(data: Record<string, unknown>): void {
     if (typeof data.name === "string") this.name = data.name;
-    // Merged, never replaced, Foundry's own update semantics.
-    if (data.flags && typeof data.flags === "object") Object.assign(this.flags, data.flags);
+    if (data.initial) this.initial = data.initial as Record<string, unknown>;
+    if (data.background) this.background = data.background as Record<string, unknown>;
+    for (const [key, value] of Object.entries(data)) {
+      if (key.split(".")[0] === "flags") merge(this as unknown as Record<string, unknown>, { [key]: value });
+    }
   }
 }
 

@@ -20,7 +20,7 @@ describe("registerSettings", () => {
 
   it("registers all three settings under the module's namespace", () => {
     const game = register();
-    expect(game.registered.map((s) => s.key)).toEqual([SETTINGS.serverUrl, SETTINGS.apiToken, SETTINGS.enabled]);
+    expect(game.registered.map((s) => s.key)).toEqual([SETTINGS.serverUrl, SETTINGS.apiToken, SETTINGS.enabled, SETTINGS.sentFinds]);
     expect(game.registered.every((s) => s.namespace === MODULE_ID)).toBe(true);
   });
 

@@ -17,6 +17,8 @@ import {
   resolveSceneApi,
   SCENE_DIRECTORY,
   scenePath,
+  openingView,
+  roomIn,
   sceneCanvasData,
   sceneFlags,
   sceneLevelData,
@@ -221,6 +223,48 @@ describe("gridOffset", () => {
   });
 });
 
+describe("where the scene opens", () => {
+  const room = { width: 1200, height: 800 };
+  const view = { x: 200, y: 100, width: 600, height: 400 };
+
+  it("is a box on the picture, or nothing", () => {
+    const { width, height } = plan();
+    expect(plan().view).toBeNull();
+    expect(planSceneUpsert(payload({ view }))?.view).toEqual(view);
+    for (const odd of [null, "all", {}, { ...view, width: 0 }, { ...view, x: -1 }, { ...view, x: width }, { ...view, height: height + 1 }]) {
+      expect(planSceneUpsert(payload({ view: odd }))?.view).toBeNull();
+    }
+  });
+
+  it("is the middle of the known part, moved with the picture, from as far back as it takes", () => {
+    const small = openingView(plan({ grid: null, view }), null, room);
+    expect(small.initial).toEqual({ x: 500, y: 300, scale: 1 });
+
+    const grid = { size: 40, originX: 10, originY: 0, distance: 5, units: "ft" };
+    const big = openingView(plan({ grid, view: { x: 0, y: 0, width: 2400, height: 1000 } }), null, room);
+    expect(big.initial).toEqual({ x: 1190, y: 500, scale: 0.5 });
+    expect(openingView(plan({ grid: null, view: { x: 0, y: 0, width: 9000, height: 9000 } }), null, room).initial).toMatchObject({ scale: 0.25 });
+    expect(openingView(plan({ view: null }), null, room)).toEqual({});
+    expect(roomIn({}).width).toBeGreaterThan(1000);
+  });
+
+  it("goes on the scene, follows a new send, and leaves one the GM chose", async () => {
+    const world = createSceneWorld();
+    const send = (box: typeof view) => writeScene(plan({ grid: null, view: box }), "masteroftales-scenes/map-42.png", apiOf(world), world.world);
+    await send(view);
+    const scene = world.scenes.contents[0]!;
+    expect(scene.initial).toMatchObject({ x: 500, y: 300 });
+    expect(findScene(world.scenes, "map-42")).toBe(scene);
+
+    await send({ ...view, x: 300 });
+    expect(scene.initial).toMatchObject({ x: 600, y: 300 });
+
+    scene.initial = { x: 50, y: 60, scale: 2 };
+    await send(view);
+    expect(scene.initial).toEqual({ x: 50, y: 60, scale: 2 });
+  });
+});
+
 describe("sceneCanvasData", () => {
   it("points the scene at a local file and lays a square over it", () => {
     const world = createSceneWorld();
@@ -231,8 +275,8 @@ describe("sceneCanvasData", () => {
     expect(data.height).toBe(3072);
     expect(data.background).toEqual({
       src: "masteroftales-scenes/map-42.png",
-      offsetX: -12,
-      offsetY: -40,
+      offsetX: 12,
+      offsetY: 40,
     });
     expect(data.grid).toEqual({ type: 1, size: 100, distance: 5, units: "ft" });
     expect(data.flags).toEqual({ [MODULE_ID]: { origin: ORIGIN_MOT, mapId: "map-42" } });
@@ -279,7 +323,7 @@ describe("noteData and the entry behind it", () => {
   it("puts the pin's label under the marker and stamps the note as ours", () => {
     const data = noteData(plan(), plan().notes[0]!, "entry-7");
 
-    expect(data).toMatchObject({ entryId: "entry-7", x: 1204.5, y: 880, text: "The tavern", global: true });
+    expect(data).toMatchObject({ entryId: "entry-7", x: 1192.5, y: 840, text: "The tavern", global: true });
     expect(data.flags).toEqual({
       [MODULE_ID]: { origin: ORIGIN_MOT, mapId: "map-42", pinId: "pin-1" },
     });
@@ -325,8 +369,8 @@ describe("the drawings", () => {
   it("turns a polyline into a Foundry polygon relative to its own corner", () => {
     const data = polylineDrawingData(plan(), plan().drawings[0]!);
 
-    expect(data.x).toBe(10);
-    expect(data.y).toBe(20);
+    expect(data.x).toBe(-2);
+    expect(data.y).toBe(-20);
     expect(data.shape).toEqual({ type: "p", width: 100, height: 200, points: [0, 0, 100, 200] });
     expect(data).toMatchObject({ strokeColor: "#c9a227", strokeWidth: 6, strokeAlpha: 1, fillType: 0 });
   });
@@ -528,6 +572,43 @@ describe("writeScene", () => {
 
 // ------------------------------------------------------------ v14 scene levels
 
+/**
+ * The picture's first grid line is at 12, 40. Each generation is asked where it
+ * would draw that pixel, by its own sums, and where the things standing on it went.
+ */
+describe("a map whose grid does not start at its corner", () => {
+  const spot = { x: 12, y: 40 };
+  const onIt = (): ScenePlan =>
+    plan({
+      notes: [{ ...plan().notes[0]!, ...spot }],
+      drawings: [{ ...plan().drawings[0]!, points: [spot, { x: 512, y: 640 }] }],
+    });
+
+  it("puts the picture, its pins, its roads and its lettering in one place on v13 and v14", () => {
+    const world = createSceneWorld();
+    const path = "masteroftales-scenes/map-42.png";
+    const onV13 = sceneCanvasData(onIt(), path, resolveSceneApi(world.v13Scope)!).background as {
+      offsetX: number;
+      offsetY: number;
+    };
+    const onV14 = sceneLevelData(onIt(), path) as Record<string, number>;
+
+    // v13: sceneX = dimensions.x - background.offsetX. v14: the level's offset is added.
+    const drawn = { x: 0 - onV13.offsetX + spot.x, y: 0 - onV13.offsetY + spot.y };
+    expect(drawn).toEqual({ x: spot.x + onV14["textures.offsetX"]!, y: spot.y + onV14["textures.offsetY"]! });
+
+    // On a corner of the scene's own grid of 100.
+    expect([drawn.x % 100, drawn.y % 100]).toEqual([0, 0]);
+
+    expect(noteData(onIt(), onIt().notes[0]!, "entry")).toMatchObject(drawn);
+    expect(polylineDrawingData(onIt(), onIt().drawings[0]!)).toMatchObject(drawn);
+
+    const lettering = textDrawingData(plan(), plan().texts[0]!) as { x: number; y: number };
+    const straight = textDrawingData(plan({ grid: null }), plan().texts[0]!) as { x: number; y: number };
+    expect({ x: lettering.x - straight.x + spot.x, y: lettering.y - straight.y + spot.y }).toEqual(drawn);
+  });
+});
+
 describe("sceneLevelData", () => {
   it("splits the picture and its grid shift the way v14 does: file on background, shift on textures", () => {
     expect(sceneLevelData(plan(), "masteroftales-scenes/map-42.png")).toEqual({
@@ -576,7 +657,7 @@ describe("writeScene on each generation", () => {
 
     expect(world.createdScenes[0]).toMatchObject({
       padding: 0,
-      background: { src: backgroundPath, offsetX: -12, offsetY: -40 },
+      background: { src: backgroundPath, offsetX: 12, offsetY: 40 },
     });
     expect(world.scenes.contents[0]!.levels).toBeUndefined();
   });
@@ -589,7 +670,7 @@ describe("writeScene on each generation", () => {
     expect(outcome).toBe("updated");
     expect(world.scenes.contents[0]!.updates[0]).toMatchObject({
       padding: 0,
-      background: { src: backgroundPath, offsetX: -12, offsetY: -40 },
+      background: { src: backgroundPath, offsetX: 12, offsetY: 40 },
     });
   });
 
@@ -706,6 +787,7 @@ describe("createSceneUpsertHandler", () => {
           options.response ?? { status: 200, bytes: PNG_BYTES, contentType: "image/png" },
         );
       },
+      fetchAreaPicture: () => Promise.reject(new Error("no hidden rooms here")),
       api: () => resolveSceneApi(world.v13Scope),
       files: () => picker.api,
       world: () => world.world,

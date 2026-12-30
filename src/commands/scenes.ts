@@ -2,8 +2,24 @@ import { stripHtml, truncate } from "../capture/html.js";
 import { ORIGIN_MOT } from "../capture/loopGuard.js";
 import { MODULE_ID } from "../protocol/version.js";
 import type { CommandLog } from "./index.js";
+import {
+  finiteNumber,
+  moduleFlags,
+  ownedEmbeddedIds,
+  pictureOffset,
+  pictureShift,
+  safeId,
+  shiftFromOffset,
+  values,
+  wholeNumber,
+} from "./sceneShared.js";
+import type { Shift } from "./sceneShared.js";
+import type { WallsReport } from "./sceneWalls.js";
+import { planWalls, wallsSentence, writeWalls } from "./sceneWalls.js";
 import type { FilePickerApi } from "./tokenImages.js";
 import { DATA_SOURCE, extensionFor, uploadedPath } from "./tokenImages.js";
+
+export { gridOffset, moduleFlags, ownedEmbeddedIds, safeId, values } from "./sceneShared.js";
 
 /**
  * `scene.upsert`: a map from Master of Tales becomes the surface this table
@@ -31,7 +47,8 @@ import { DATA_SOURCE, extensionFor, uploadedPath } from "./tokenImages.js";
  *     stable, and not a title somebody may rename.
  *  3. **This module replaces what it owns and touches nothing else.** Every note
  *     and drawing it writes is stamped; a re-send deletes its *own* stamped
- *     documents and writes them again. A wall the GM drew, a light they placed, a
+ *     documents and writes them again. (Walls, doors, lights and tiles are the
+ *     exception, because play changes them: commands/sceneWalls.ts.) A wall the GM drew, a light they placed, a
  *     token they parked and a note they pinned by hand all survive. Rebuild
  *     rather than diff, because the alternative is a three-way merge over
  *     documents in somebody else's world and the failure mode of a bad merge is a
@@ -52,9 +69,13 @@ export interface SceneUpsertPayload {
   width?: unknown;
   height?: unknown;
   grid?: unknown;
+  /** The part of the picture to open on. Null for all of it. */
+  view?: unknown;
   notes?: unknown;
   texts?: unknown;
   drawings?: unknown;
+  /** commands/sceneWalls.ts reads it. Null from a map without any. */
+  walls?: unknown;
 }
 
 /** The square the map is drawn on, when it has one. */
@@ -66,6 +87,14 @@ export interface GridPlan {
   /** What one square is worth, and in what, MoT's numbers, not assumed here. */
   distance: number;
   units: string;
+}
+
+/** The part of the picture the scene opens on, in the map's own pixels. */
+export interface ViewPlan {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 /** One pin, on its way to being a Note with a journal entry behind it. */
@@ -112,6 +141,7 @@ export interface ScenePlan {
   width: number;
   height: number;
   grid: GridPlan | null;
+  view: ViewPlan | null;
   notes: NotePlan[];
   texts: TextPlan[];
   drawings: DrawingPlan[];
@@ -119,9 +149,6 @@ export interface ScenePlan {
 
 /** A scene name, not a document. */
 export const MAX_SCENE_NAME_LENGTH = 120;
-
-/** MoT ids are short handles. Anything longer is a payload bug. */
-export const MAX_ID_LENGTH = 200;
 
 /** A note's body is a paragraph, not a chapter. */
 export const MAX_NOTE_TEXT_LENGTH = 20_000;
@@ -166,10 +193,21 @@ export function planSceneUpsert(payload: unknown): ScenePlan | null {
     width,
     height,
     grid: planGrid(source.grid),
+    view: planView(source.view, width, height),
     notes: planList(source.notes, planNote, MAX_NOTES),
     texts: planList(source.texts, planText, MAX_TEXTS),
     drawings: planList(source.drawings, planDrawing, MAX_DRAWINGS),
   };
+}
+
+/** The box to open on, or null for anything that is not one on this picture. */
+export function planView(value: unknown, width: number, height: number): ViewPlan | null {
+  const source = value as Record<keyof ViewPlan, unknown> | null | undefined;
+  const [x, y, across, down] = [source?.x, source?.y, source?.width, source?.height].map(wholeNumber);
+  if (x == null || y == null || across == null || down == null) return null;
+  if (x < 0 || y < 0 || across <= 0 || down <= 0 || x + across > width || y + down > height) return null;
+
+  return { x, y, width: across, height: down };
 }
 
 /**
@@ -306,25 +344,6 @@ function planList<T>(value: unknown, plan: (entry: unknown) => T | null, max: nu
   return planned;
 }
 
-/**
- * An id off the wire, or null.
- *
- * The map id goes into a URL path and into a filename, so the refusals are about
- * both: no control characters, no whitespace, no separators, and never `.` or
- * `..`. `handoutNodeId`'s rule, and here it is load-bearing twice over,
- * `../../worlds/…` must not be able to name a file.
- */
-export function safeId(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-
-  const trimmed = value.trim();
-  if (trimmed === "" || trimmed.length > MAX_ID_LENGTH) return null;
-  if (/[\u0000-\u0020\u007f/\\]/.test(trimmed)) return null;
-  if (trimmed === "." || trimmed === "..") return null;
-
-  return trimmed;
-}
-
 /** Stripped of markup and capped. Foundry renders these as text, so no escaping. */
 function plainText(value: unknown, max: number): string | null {
   if (typeof value !== "string") return null;
@@ -341,15 +360,6 @@ export function hexColor(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(trimmed) ? trimmed : null;
-}
-
-function finiteNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function wholeNumber(value: unknown): number | null {
-  const number = finiteNumber(value);
-  return number === null ? null : Math.round(number);
 }
 
 // ------------------------------------------------------------- the background
@@ -502,6 +512,15 @@ export interface SceneLike {
   flags?: Record<string, unknown> | null;
   notes?: unknown;
   drawings?: unknown;
+  walls?: unknown;
+  lights?: unknown;
+  tiles?: unknown;
+  /** v13's picture and where it stands. */
+  background?: unknown;
+  /** `{ x, y, scale }`, where a client opens it. Nulls until somebody says. */
+  initial?: unknown;
+  /** Foundry's own grid object: what a square is worth when MoT sent none. */
+  grid?: unknown;
   /**
    * v14+: the scene's Levels, an embedded collection. Absent on v13. Where the
    * picture actually lives from v14 on: see `sceneLevelData`.
@@ -511,12 +530,15 @@ export interface SceneLike {
   initialLevel?: unknown;
   update(data: Record<string, unknown>): unknown;
   createEmbeddedDocuments(embeddedName: string, data: Record<string, unknown>[]): unknown;
+  updateEmbeddedDocuments(embeddedName: string, data: Record<string, unknown>[]): unknown;
   deleteEmbeddedDocuments(embeddedName: string, ids: string[]): unknown;
 }
 
 /** A v14 `Level`, as this module touches it: it only ever updates one. */
 export interface LevelLike {
   id?: string | null;
+  /** Where its picture stands. */
+  textures?: unknown;
   update(data: Record<string, unknown>): unknown;
 }
 
@@ -643,28 +665,6 @@ export function pinEntryFlags(mapId: string, pinId: string): Record<string, Reco
 }
 
 /**
- * How far to shift the picture so the drawn grid lands under the painted one.
- *
- * Foundry's grid is anchored to the scene rectangle's top-left corner and cannot
- * be moved; the background can. So a map whose first intersection sits at image
- * pixel `origin` is shifted back by `origin mod size`: the smallest shift that
- * aligns the two, and never more than one square.
- *
- * A negative origin (which MoT refuses, but a wire is a wire) shifts the other
- * way rather than producing a positive remainder, which is what `%` on a
- * negative number would give.
- */
-export function gridOffset(origin: number, size: number): number {
-  if (!Number.isFinite(origin) || !Number.isFinite(size) || size <= 0) return 0;
-
-  const shift = Math.round(origin) % Math.round(size);
-  // Spelled as a branch rather than a negation so that an aligned map gets a
-  // plain `0` rather than JavaScript's `-0`, which is the same number and a
-  // different thing to read in a document a customer may open.
-  return shift === 0 ? 0 : -shift;
-}
-
-/**
  * The `Scene.create` argument, and the half of `scene.update` that describes the
  * canvas.
  *
@@ -677,7 +677,7 @@ export function gridOffset(origin: number, size: number): number {
  * in the picture's own pixels, and Foundry's canvas coordinates include the
  * padding around the scene rectangle. Foundry's default of 0.25 put every pin a
  * quarter of a map up and to the left of its landmark; with no padding, image
- * pixels and canvas pixels are the same numbers.
+ * pixels and canvas pixels differ by `pictureShift` and nothing else.
  *
  * **On a Foundry with Scene Levels (v14+) there is no `background` here.**
  * `Scene#background` is deprecated there and a value written to it never
@@ -702,19 +702,61 @@ export function sceneCanvasData(plan: ScenePlan, backgroundPath: string, api: Sc
   };
 }
 
-/** v13's `Scene#background`: the picture, shifted so the grids line up. */
-function backgroundOf(plan: ScenePlan, backgroundPath: string): Record<string, unknown> {
-  const grid = plan.grid;
+/** The window a scene is opened in, less what Foundry covers of it. */
+export interface Room {
+  width: number;
+  height: number;
+}
+
+/** The sidebar, and the row of scenes and players over and under the canvas. */
+const COVERED = { width: 340, height: 140 };
+/** Foundry's own limits on a zoom. */
+const ZOOM = { least: 0.25, most: 3 };
+
+/** The GM's own window: the best guess there is at the table's. */
+export function roomIn(scope: unknown): Room {
+  const { innerWidth, innerHeight } = (scope ?? {}) as { innerWidth?: unknown; innerHeight?: unknown };
   return {
-    src: backgroundPath,
-    offsetX: grid ? gridOffset(grid.originX, grid.size) : 0,
-    offsetY: grid ? gridOffset(grid.originY, grid.size) : 0,
+    width: Math.max(400, (finiteNumber(innerWidth) ?? 1600) - COVERED.width),
+    height: Math.max(300, (finiteNumber(innerHeight) ?? 900) - COVERED.height),
   };
 }
 
 /**
- * The `level.update` argument for v14+: the same picture and the same grid
- * shift as v13's `background`, split the way v14 splits it. The file lives on
+ * Where a client opens the scene: on the middle of the part of the map everybody has,
+ * from far enough back to see all of it. The paper round it goes on past that.
+ *
+ * A GM who set the opening view themselves keeps it. The last one written here is
+ * stamped on the scene, so that a view which is not that one is known for theirs.
+ */
+export function openingView(plan: ScenePlan, scene: SceneLike | null, room: Room): Record<string, unknown> {
+  if (!plan.view) return {};
+
+  const now = scene?.initial as Record<string, unknown> | null | undefined;
+  const ours = scene && (moduleFlags(scene)?.view as Record<string, unknown> | undefined);
+  const isSet = finiteNumber(now?.x) !== null || finiteNumber(now?.y) !== null || finiteNumber(now?.scale) !== null;
+  if (isSet && !["x", "y", "scale"].every((key) => now?.[key] === ours?.[key])) return {};
+
+  const { x, y, width, height } = plan.view;
+  const shift = pictureShift(plan.grid);
+  const zoom = Math.min(room.width / width, room.height / height, 1);
+  const initial = {
+    x: Math.round(x + width / 2) + shift.x,
+    y: Math.round(y + height / 2) + shift.y,
+    scale: Math.floor(Math.min(ZOOM.most, Math.max(ZOOM.least, zoom)) * 100) / 100,
+  };
+  return { initial, flags: { [MODULE_ID]: { ...sceneFlags(plan.mapId)[MODULE_ID], view: initial } } };
+}
+
+/** v13's `Scene#background`: the picture, shifted so the grids line up. */
+function backgroundOf(plan: ScenePlan, backgroundPath: string): Record<string, unknown> {
+  const offset = pictureOffset(pictureShift(plan.grid), "background");
+  return { src: backgroundPath, offsetX: offset.x, offsetY: offset.y };
+}
+
+/**
+ * The `level.update` argument for v14+: the same picture in the same
+ * place as v13's `background`, split the way v14 splits it. The file lives on
  * `Level#background`; the placement (`offsetX`/`offsetY`, beside anchor, fit
  * and scale) lives on `Level#textures`, which is what Foundry's own deprecation
  * of `Scene#background` points at.
@@ -723,12 +765,8 @@ function backgroundOf(plan: ScenePlan, backgroundPath: string): Record<string, u
  * level's tint, colour, foreground and everything else the keeper set alone.
  */
 export function sceneLevelData(plan: ScenePlan, backgroundPath: string): Record<string, unknown> {
-  const grid = plan.grid;
-  return {
-    "background.src": backgroundPath,
-    "textures.offsetX": grid ? gridOffset(grid.originX, grid.size) : 0,
-    "textures.offsetY": grid ? gridOffset(grid.originY, grid.size) : 0,
-  };
+  const offset = pictureOffset(pictureShift(plan.grid), "level");
+  return { "background.src": backgroundPath, "textures.offsetX": offset.x, "textures.offsetY": offset.y };
 }
 
 /**
@@ -765,10 +803,11 @@ export const DEFAULT_GRIDLESS_SIZE = 100;
 
 /** The `Note` document for one pin. */
 export function noteData(plan: ScenePlan, note: NotePlan, entryId: string): Record<string, unknown> {
+  const shift = pictureShift(plan.grid);
   return {
     entryId,
-    x: note.x,
-    y: note.y,
+    x: note.x + shift.x,
+    y: note.y + shift.y,
     // The pin's own label, which is what a player reads under the marker
     // without opening anything.
     text: note.label,
@@ -889,10 +928,11 @@ export function pinEntryUpdate(
 export function textDrawingData(plan: ScenePlan, text: TextPlan): Record<string, unknown> {
   const width = Math.max(Math.round(text.text.length * text.size * 0.62), text.size);
   const height = Math.round(text.size * 1.5);
+  const shift = pictureShift(plan.grid);
 
   return {
-    x: Math.round(text.x - width / 2),
-    y: Math.round(text.y - height / 2),
+    x: Math.round(text.x - width / 2) + shift.x,
+    y: Math.round(text.y - height / 2) + shift.y,
     shape: { type: SHAPE_RECTANGLE, width, height },
     text: text.text,
     fontSize: text.size,
@@ -932,9 +972,10 @@ export function polylineDrawingData(plan: ScenePlan, drawing: DrawingPlan): Reco
   if (drawing.dash) extra.dash = drawing.dash;
   if (drawing.kind) extra.kind = drawing.kind;
 
+  const shift = pictureShift(plan.grid);
   return {
-    x: left,
-    y: top,
+    x: left + shift.x,
+    y: top + shift.y,
     shape: {
       type: SHAPE_POLYGON,
       width: Math.max(...xs) - left,
@@ -959,46 +1000,6 @@ export interface SceneWorld {
   entries(): unknown;
   /** `game.folders`. */
   folders(): unknown;
-}
-
-/**
- * Foundry's collections are Map subclasses, so spreading one yields `[id, doc]`
- * pairs; `.contents` is the documented array accessor. The same walk
- * commands/handouts.ts makes, and kept local for its reason.
- */
-export function values<T>(collection: unknown): T[] {
-  if (!collection) return [];
-  if (Array.isArray(collection)) return collection as T[];
-
-  const contents = (collection as { contents?: unknown }).contents;
-  if (Array.isArray(contents)) return contents as T[];
-
-  const iterate = (collection as { values?: () => Iterable<unknown> }).values;
-  if (typeof iterate === "function") {
-    try {
-      return [...iterate.call(collection)] as T[];
-    } catch {
-      return [];
-    }
-  }
-
-  if (typeof (collection as Iterable<unknown>)[Symbol.iterator] === "function") {
-    try {
-      return [...(collection as Iterable<unknown>)] as T[];
-    } catch {
-      return [];
-    }
-  }
-
-  return [];
-}
-
-/** This module's flag block on a document, if it wrote one. */
-export function moduleFlags(
-  doc: { flags?: Record<string, unknown> | null } | null | undefined,
-): Record<string, unknown> | null {
-  const scoped = doc?.flags?.[MODULE_ID];
-  return scoped && typeof scoped === "object" ? (scoped as Record<string, unknown>) : null;
 }
 
 /** The scene this MoT map was written to before, if any. */
@@ -1048,23 +1049,6 @@ export function folderData(): Record<string, unknown> {
   };
 }
 
-/**
- * The ids of the embedded documents **this module owns** on a scene.
- *
- * The whole of rule 3 lives in this one function: what is stamped is replaced,
- * and what is not stamped is a wall the GM drew, a light they placed or a note
- * they pinned by hand, and is never touched.
- */
-export function ownedEmbeddedIds(collection: unknown, mapId: string): string[] {
-  return values<{ id?: string | null; flags?: Record<string, unknown> | null }>(collection)
-    .filter((doc) => {
-      const flags = moduleFlags(doc);
-      return flags?.origin === ORIGIN_MOT && flags?.mapId === mapId;
-    })
-    .map((doc) => doc.id)
-    .filter((id): id is string => typeof id === "string" && id !== "");
-}
-
 // ----------------------------------------------------------------- the write
 
 /** What `writeScene` did, for the notification and for the tests. */
@@ -1083,9 +1067,8 @@ export async function writeScene(
   world: SceneWorld,
   log?: CommandLog,
 ): Promise<SceneOutcome> {
-  const canvas = sceneCanvasData(plan, backgroundPath, api);
-
   const existing = findScene(world.scenes(), plan.mapId);
+  const canvas = { ...sceneCanvasData(plan, backgroundPath, api), ...openingView(plan, existing, roomIn(globalThis)) };
 
   let scene: SceneLike | null = existing;
   let outcome: SceneOutcome = "updated";
@@ -1246,6 +1229,8 @@ export interface SceneUpsertDeps {
   isActive(): boolean;
   /** `GET /api/v1/bridge/maps/<mapId>/background`, with the bearer token. */
   fetchBackground(mapId: string): Promise<SceneBackgroundResponse>;
+  /** `GET /api/v1/bridge/map_patches/<patchId>/picture`: one tile of a hidden area. */
+  fetchAreaPicture(patchId: string, part: string): Promise<SceneBackgroundResponse>;
   /** Resolves the Foundry document classes. Called per command, not cached. */
   api(): SceneApi | null;
   /** Resolves FilePicker. Called per command, not cached. */
@@ -1272,6 +1257,10 @@ export interface SceneUpsertDeps {
  * ever leaves an unhandled rejection.
  */
 export function createSceneUpsertHandler(deps: SceneUpsertDeps): (payload: unknown) => void {
+  // One at a time. A big cave takes a second or two, and a second press inside it
+  // would find a scene with no walls on it yet and write them all again.
+  let last: Promise<void> = Promise.resolve();
+
   return (payload: unknown): void => {
     if (!deps.isActive()) return;
 
@@ -1281,14 +1270,15 @@ export function createSceneUpsertHandler(deps: SceneUpsertDeps): (payload: unkno
       return;
     }
 
-    void run(deps, plan).catch((error: unknown) => {
+    const walls = (payload as SceneUpsertPayload).walls;
+    last = last.then(() => run(deps, plan, walls)).catch((error: unknown) => {
       deps.log?.warn?.("[masteroftales-bridge] could not write a scene from Master of Tales", error);
       deps.notify("error", `Could not build the scene "${plan.title}": something in this world refused the write.`);
     });
   };
 }
 
-async function run(deps: SceneUpsertDeps, plan: ScenePlan): Promise<void> {
+async function run(deps: SceneUpsertDeps, plan: ScenePlan, sentWalls: unknown): Promise<void> {
   const api = deps.api();
   if (!api) {
     deps.log?.warn?.("[masteroftales-bridge] no Foundry scene classes available; dropping scene.upsert");
@@ -1335,13 +1325,65 @@ async function run(deps: SceneUpsertDeps, plan: ScenePlan): Promise<void> {
     return;
   }
 
+  const before = findScene(deps.world().scenes(), plan.mapId);
+  const stood = before && pictureStands(before);
   const outcome = await writeScene(plan, backgroundPath, api, deps.world(), deps.log);
+  const walls = await wallsOf(deps, plan, sentWalls, api, files);
 
   deps.log?.debug?.(`[masteroftales-bridge] scene ${plan.mapId} ${outcome}`);
-  deps.notify(
-    "info",
+  const said = [
     outcome === "created"
       ? `Scene "${plan.title}" created from Master of Tales. Activate it when the party is ready.`
       : `Scene "${plan.title}" updated from Master of Tales.`,
-  );
+    stood && movedSentence(stood, pictureShift(plan.grid)),
+    wallsSentence(walls, outcome),
+  ];
+  deps.notify("info", said.filter(Boolean).join(" "));
+  for (const problem of walls.problems) deps.notify("warn", `Scene "${plan.title}": ${problem}`);
+}
+
+/** Where a scene's picture stands, before a send puts it anywhere else. */
+function pictureStands(scene: SceneLike): Shift {
+  const level = initialLevel(scene);
+  return level ? shiftFromOffset(level.textures, "level") : shiftFromOffset(scene.background, "background");
+}
+
+/** What the GM hears when the picture moved under things this module does not own. */
+export function movedSentence(from: Shift, to: Shift): string | null {
+  const across = to.x - from.x;
+  const down = to.y - from.y;
+  const ways = [
+    across !== 0 && `${Math.abs(across)} pixels ${across < 0 ? "left" : "right"}`,
+    down !== 0 && `${Math.abs(down)} pixels ${down < 0 ? "up" : "down"}`,
+  ].filter(Boolean);
+  if (ways.length === 0) return null;
+
+  return `Its picture moved ${ways.join(" and ")} to fit the grid. Walls, lights and tokens you placed yourself did not move with it.`;
+}
+
+/** The walls, on the scene that is there by now. A failure here never loses the scene. */
+async function wallsOf(
+  deps: SceneUpsertDeps,
+  plan: ScenePlan,
+  sent: unknown,
+  api: SceneApi,
+  files: FilePickerApi,
+): Promise<WallsReport> {
+  const scene = findScene(deps.world().scenes(), plan.mapId);
+  if (!scene) return { walls: "none", tiles: false, problems: [] };
+
+  return writeWalls(planWalls(sent), {
+    scene,
+    mapId: plan.mapId,
+    grid: plan.grid,
+    anchoredTiles: api.sceneLevels || initialLevel(scene) !== null,
+    log: deps.log,
+    // Copied into this world for the background's reason. The name is the piece's
+    // own id, which no later drawing of the map uses again.
+    picture: async (patchId, part) => {
+      const { status, bytes, contentType } = await deps.fetchAreaPicture(patchId, part);
+      if (status !== 200 || !bytes || bytes.length === 0) return null;
+      return uploadBackground(files, `${patchId}-${part}`, { bytes, contentType }, globalThis, deps.log);
+    },
+  });
 }

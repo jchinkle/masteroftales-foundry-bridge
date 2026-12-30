@@ -8,6 +8,7 @@ import { registerCombatCapture } from "./capture/combat.js";
 import type { DocumentContext } from "./capture/documents.js";
 import { registerItemCapture } from "./capture/items.js";
 import { PriorValues } from "./capture/priorValues.js";
+import { registerDoorCapture } from "./capture/doors.js";
 import { registerSceneCapture } from "./capture/scenes.js";
 import { createActorCreateHandler, resolveActorApi } from "./commands/actorCreate.js";
 import type { PlaceableActor } from "./commands/actorPlace.js";
@@ -34,9 +35,17 @@ import {
 } from "./commands/images.js";
 import type { SessionSummary } from "./commands/index.js";
 import { createDispatcher, NO_SESSION } from "./commands/index.js";
-import type { SceneBackgroundResponse } from "./commands/scenes.js";
+import type { SceneBackgroundResponse, SceneLike } from "./commands/scenes.js";
 import { createSceneUpsertHandler, resolveSceneApi } from "./commands/scenes.js";
+import { createDoorHandler } from "./commands/sceneWalls.js";
 import { resolveFilePicker } from "./commands/tokenImages.js";
+import { ANSWER_WITHIN_MS, Asker } from "./finds/ask.js";
+import { Look } from "./finds/look.js";
+import { readParts } from "./finds/parts.js";
+import type { SeenQuestion } from "./finds/protocol.js";
+import { ASK_ME_EVENT, SEEN_QUERY } from "./finds/protocol.js";
+import type { Sent, SightingsBody } from "./finds/sightings.js";
+import { Sightings } from "./finds/sightings.js";
 import type { ActorSheetBody, ActorSheetFailure } from "./protocol/actorSheet.js";
 import type { ActorCatalogBody, ActorCreationBody } from "./protocol/actors.js";
 import { resolveAssetBase } from "./protocol/actors.js";
@@ -48,17 +57,21 @@ import {
   ACTOR_CREATIONS_PATH,
   ACTOR_SHEETS_PATH,
   ACTORS_PATH,
+  areaPicturePath,
   EVENTS_PATH,
   handoutPath,
   isConfigured,
   readSettings,
   registerSettings,
   sceneBackgroundPath,
+  SETTINGS,
+  SIGHTINGS_PATH,
   testConnection,
 } from "./settings.js";
 import type { PostResult } from "./transport/outbox.js";
 import { Outbox } from "./transport/outbox.js";
 import { Heartbeat } from "./transport/heartbeat.js";
+import { fetchPicture } from "./transport/pictures.js";
 import type { SocketLike } from "./transport/socket.js";
 import { BridgeSocket } from "./transport/socket.js";
 import { apiUrl, cableUrl, checkServerUrl } from "./transport/urls.js";
@@ -153,6 +166,10 @@ class Bridge {
    */
   private sequence = 0;
 
+  /** Hidden rooms the players' characters have seen: who to ask, and what to send. */
+  private readonly asker: Asker;
+  private readonly sightings: Sightings;
+
   private settings: BridgeSettings;
   private session: SessionSummary = { ...NO_SESSION };
   private tokenRejected = false;
@@ -233,7 +250,8 @@ class Bridge {
       // free. Nothing is activated: that gesture stays the GM's.
       onSceneUpsert: createSceneUpsertHandler({
         isActive: () => this.isActive(),
-        fetchBackground: (mapId) => this.fetchSceneBackground(mapId),
+        fetchBackground: (mapId) => this.fetchPicture(sceneBackgroundPath(mapId)),
+        fetchAreaPicture: (patchId, part) => this.fetchPicture(areaPicturePath(patchId, part)),
         api: () => resolveSceneApi(globalThis),
         files: () => resolveFilePicker(globalThis),
         world: () => ({
@@ -373,6 +391,35 @@ class Bridge {
       clearTimer: (handle) => globalThis.clearTimeout(handle as number),
       log,
     });
+
+    this.sightings = new Sightings({
+      canSend: () => isConfigured(this.settings) && !this.tokenRejected,
+      post: (body) => this.postJson(SIGHTINGS_PATH, body),
+      bridgeInfo,
+      load: loadSentFinds,
+      save: saveSentFinds,
+      onWake: () => this.asker.askEverybody(),
+      now: () => Date.now(),
+      setTimer: (fn, ms) => globalThis.setTimeout(fn, ms),
+      clearTimer: (handle) => globalThis.clearTimeout(handle as number),
+      log,
+    });
+
+    this.asker = new Asker({
+      isActive: () => this.isActive(),
+      players: () =>
+        [...(game.users ?? [])]
+          .filter((user) => user.active === true && user.isGM !== true)
+          .map((user) => ({ id: user.id, viewing: user.viewedScene ?? null })),
+      activeScene: () => game.scenes?.active?.id ?? null,
+      scene: (id) => (game.scenes?.get?.(id) as SceneLike | undefined) ?? null,
+      query: (userId, question: SeenQuestion) => askUser(userId, question),
+      tally: this.sightings,
+      now: () => Date.now(),
+      setTimer: (fn, ms) => globalThis.setTimeout(fn, ms),
+      clearTimer: (handle) => globalThis.clearTimeout(handle as number),
+      log,
+    });
   }
 
   start(): void {
@@ -422,12 +469,22 @@ class Bridge {
     registerActorCapture(documents);
     registerItemCapture(documents);
     registerSceneCapture(documents);
+    registerDoorCapture(documents, (userId) => game.users?.get(userId)?.isGM === true);
+
+    Hooks.on("updateWall", (wall: unknown, change: unknown) => this.asker.wallChanged(wall, change));
+    Hooks.on("updateTile", (tile: unknown, change: unknown) => this.asker.tileChanged(tile, change));
+    Hooks.on("updateScene", (scene: unknown, change: unknown) => this.asker.sceneChanged(scene, change));
+    game.socket?.on(SOCKET_CHANNEL, (event: unknown) => this.asker.heard(event));
 
     // Somebody joining or leaving is the one roster change worth not waiting a
     // heartbeat for: a player alt-tabs into the game *because* the GM said they
     // were about to show them something. `beat()` is a no-op while one is
     // already in flight, so a whole party logging in at once is one extra POST.
-    Hooks.on("userConnected", () => this.heartbeat.beat());
+    Hooks.on("userConnected", (user: FoundryUser) => {
+      this.heartbeat.beat();
+      // A GM coming or going may have made this the client that asks.
+      if (user?.isGM === true) globalThis.setTimeout(() => this.asker.askEverybody(), GMS_SETTLE_MS);
+    });
 
     this.chip.render();
     this.reconfigure();
@@ -444,6 +501,8 @@ class Bridge {
     this.settings = readSettings();
     this.tokenRejected = false;
     this.outbox.resume();
+    this.sightings.restart();
+    this.asker.askEverybody();
 
     if (!isConfigured(this.settings)) {
       this.socket.stop();
@@ -461,28 +520,32 @@ class Bridge {
     notify(outcome.ok ? "info" : "error", outcome.message);
   }
 
-  private async postBatch(batch: EventBatch): Promise<PostResult> {
+  private postBatch(batch: EventBatch): Promise<PostResult> {
+    return this.postJson(EVENTS_PATH, batch);
+  }
+
+  private async postJson(path: string, body: EventBatch | SightingsBody): Promise<PostResult> {
     const check = checkServerUrl(this.settings.serverUrl);
     if (!check.ok) throw new Error(check.reason ?? "Invalid server URL");
 
-    const response = await fetch(apiUrl(check.normalized ?? this.settings.serverUrl, EVENTS_PATH), {
+    const response = await fetch(apiUrl(check.normalized ?? this.settings.serverUrl, path), {
       method: "POST",
       headers: {
         Authorization: `Bearer ${this.settings.apiToken}`,
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      body: JSON.stringify(batch),
+      body: JSON.stringify(body),
     });
 
-    let body: unknown = null;
+    let answer: unknown = null;
     try {
-      body = await response.json();
+      answer = await response.json();
     } catch {
       // 202 with an empty body is legal; so is a 502 of HTML from a proxy.
     }
 
-    return { status: response.status, body, retryAfter: response.headers.get("Retry-After") };
+    return { status: response.status, body: answer, retryAfter: response.headers.get("Retry-After") };
   }
 
   /**
@@ -514,47 +577,12 @@ class Bridge {
     return { status: response.status, body };
   }
 
-  /**
-   * One map's background picture, as bytes.
-   *
-   * The only fetch in this file that reads a *body* rather than a document, and
-   * the only one whose answer is not JSON. It reports what happened rather than
-   * throwing, exactly like `fetchHandout`, except where the network itself
-   * refused, which `commands/scenes.ts` catches and turns into a sentence on
-   * the keeper's screen.
-   */
-  private async fetchSceneBackground(mapId: string): Promise<SceneBackgroundResponse> {
+  /** A map's background, or a tile of its hidden areas. See transport/pictures.ts. */
+  private async fetchPicture(path: string): Promise<SceneBackgroundResponse> {
     const check = checkServerUrl(this.settings.serverUrl);
     if (!check.ok) throw new Error(check.reason ?? "Invalid server URL");
 
-    const response = await fetch(
-      apiUrl(check.normalized ?? this.settings.serverUrl, sceneBackgroundPath(mapId)),
-      {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${this.settings.apiToken}`,
-          Accept: "image/*",
-        },
-      },
-    );
-
-    if (response.status !== 200) return { status: response.status, bytes: null, contentType: null };
-
-    let bytes: Uint8Array | null = null;
-    try {
-      bytes = new Uint8Array(await response.arrayBuffer());
-    } catch {
-      // A body that ended mid-flight. Reported as a status this side can act on
-      // rather than thrown into a socket handler.
-    }
-
-    return {
-      status: response.status,
-      bytes,
-      // Split on `;` because a served picture may carry a charset it does not
-      // need, and the extension comes from the type alone.
-      contentType: (response.headers.get("Content-Type") ?? "").split(";")[0]?.trim() || null,
-    };
+    return fetchPicture(apiUrl(check.normalized ?? this.settings.serverUrl, path), this.settings.apiToken);
   }
 
   /**
@@ -660,6 +688,67 @@ class Bridge {
 }
 
 let bridge: Bridge | null = null;
+
+/** The hook that says a GM came or went may run before Foundry has picked the active one. */
+const GMS_SETTLE_MS = 1_000;
+
+// ---------------------------------------------------------- the hidden rooms
+//
+// The active GM's client asks and the players' answer, so unlike the bridge this half
+// runs on every client. See finds/look.ts and finds/ask.ts.
+
+const look = new Look({
+  scene: () => {
+    if (typeof canvas === "undefined" || canvas?.ready !== true || game.user?.isGM !== false) return null;
+    return (canvas.scene as SceneLike | null | undefined) ?? null;
+  },
+  tokenVision: () => canvas?.visibility?.tokenVision !== false,
+  sees: (point) => {
+    // A player with no token on the scene sees nothing of it. Not left to Foundry to say.
+    if (canvas?.effects?.visionSources?.size === 0) return false;
+    return canvas?.visibility?.testVisibility?.(point, { tolerance: 0 }) === true;
+  },
+  askMe: (scene) => {
+    const user = game.user?.id;
+    if (user) game.socket?.emit(SOCKET_CHANNEL, { type: ASK_ME_EVENT, user, scene });
+  },
+  now: () => Date.now(),
+  setTimer: (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer: (handle) => globalThis.clearTimeout(handle as number),
+});
+
+function registerLook(): void {
+  if (typeof CONFIG === "undefined" || !CONFIG.queries) return;
+  // Foundry 14 says who asks. Players may ask each other things, and this is not theirs to ask.
+  CONFIG.queries[SEEN_QUERY] = (question, context) => (context?.user?.isGM === false ? null : look.answer(question));
+  Hooks.on("sightRefresh", () => look.sightChanged());
+  Hooks.on("canvasReady", () => look.arrived());
+}
+
+function askUser(userId: string, question: SeenQuestion): Promise<unknown> {
+  const user = game.users?.get(userId);
+  if (typeof user?.query !== "function") return Promise.resolve(null);
+  return user.query(SEEN_QUERY, question, { timeout: ANSWER_WITHIN_MS });
+}
+
+/** By world, because one browser may run several and the maps' ids are all it has to go by. */
+function sentFindsByWorld(): Record<string, unknown> {
+  const all = game.settings.get(MODULE_ID, SETTINGS.sentFinds);
+  return all && typeof all === "object" ? { ...(all as Record<string, unknown>) } : {};
+}
+
+/** Those of maps this world still has. */
+function loadSentFinds(): Record<string, unknown> {
+  const sent = (sentFindsByWorld()[game.world?.id ?? ""] ?? {}) as Record<string, unknown>;
+  const maps = new Set([...(game.scenes ?? [])].map((scene) => readParts(scene as SceneLike)?.mapId));
+  return Object.fromEntries(Object.entries(sent).filter(([mapId]) => maps.has(mapId)));
+}
+
+function saveSentFinds(sent: Sent): void {
+  void game.settings
+    .set(MODULE_ID, SETTINGS.sentFinds, { ...sentFindsByWorld(), [game.world?.id ?? ""]: sent })
+    .catch((error: unknown) => log.debug("could not note which hidden rooms were sent", error));
+}
 
 // ---------------------------------------------------------- the image path
 //
@@ -788,12 +877,26 @@ Hooks.once("init", () => {
     notify,
   });
   registerImageListener();
+  registerLook();
 });
 
 Hooks.once("ready", () => {
   // Before the activation gate, deliberately — every client needs this, and the
   // gate below returns.
   registerImageListener();
+
+  // Before the gate too, and asked again at every door. The scene is this world's
+  // own by now: its hidden rooms open with Master of Tales unreachable, and for
+  // whichever GM is the active one tonight.
+  Hooks.on(
+    "updateWall",
+    createDoorHandler({
+      isActive: () => isActiveGM(game),
+      isGM: (userId) => game.users?.get(userId)?.isGM === true,
+      notify,
+      log,
+    }),
+  );
 
   if (!isActiveGM(game)) {
     // The idle path, and by far the most common one: every player's client, plus
@@ -803,13 +906,24 @@ Hooks.once("ready", () => {
       ? "another GM is the active GM on this world"
       : "this client is not the active GM";
     console.info(`${LOG_PREFIX} bridge idle — ${why}.`);
+    // The active GM can leave. Another who has a key of their own takes over then,
+    // without having to reload.
+    if (game.user?.isGM === true) Hooks.on("userConnected", () => globalThis.setTimeout(takeOver, GMS_SETTLE_MS));
     return;
   }
 
+  startBridge();
+});
+
+function takeOver(): void {
+  if (!bridge && isActiveGM(game) && isConfigured(readSettings())) startBridge();
+}
+
+function startBridge(): void {
   bridge = new Bridge();
   bridge.start();
   console.info(`${LOG_PREFIX} bridge active (module ${moduleVersion()}, Foundry ${game.version ?? "?"}).`);
-});
+}
 
 /**
  * A "Test connection" button, injected into the module's own section of the

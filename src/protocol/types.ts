@@ -193,6 +193,13 @@ export interface SceneActivatedPayload {
   name: string | null;
 }
 
+/** A secret door that came with a map from Master of Tales, opened by the GM. */
+export interface SecretDoorOpenedPayload {
+  mapId: string;
+  /** The door's line in the map's own pixels, exactly as `scene.upsert` gave it. */
+  door: [number, number, number, number];
+}
+
 export type InboundEnvelope =
   | Envelope<RollMadePayload>
   | Envelope<ChatPostedPayload>
@@ -203,7 +210,8 @@ export type InboundEnvelope =
   | Envelope<ActorChangedPayload>
   | Envelope<ItemChangePayload>
   | Envelope<CurrencyChangedPayload>
-  | Envelope<SceneActivatedPayload>;
+  | Envelope<SceneActivatedPayload>
+  | Envelope<SecretDoorOpenedPayload>;
 
 // ------------------------------------------------------------------- batching
 

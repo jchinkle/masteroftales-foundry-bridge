@@ -18,6 +18,7 @@ export const SETTINGS = {
   serverUrl: "serverUrl",
   apiToken: "apiToken",
   enabled: "enabled",
+  sentFinds: "sentFinds",
 } as const;
 
 export const DEFAULT_SERVER_URL = "https://masteroftales.com";
@@ -69,6 +70,11 @@ export function sceneBackgroundPath(mapId: string): string {
   return `/api/v1/bridge/maps/${encodeURIComponent(mapId)}/background`;
 }
 
+/** One tile of a hidden area of a map, as a picture. Read for the background's reason. */
+export function areaPicturePath(patchId: string, part: string): string {
+  return `/api/v1/bridge/map_patches/${encodeURIComponent(patchId)}/picture?part=${encodeURIComponent(part)}`;
+}
+
 /**
  * This world's actor catalog. The one endpoint the module **pushes a list** to
  * rather than a record — see protocol/actors.ts for why it is a POST out instead
@@ -99,6 +105,9 @@ export const ACTOR_CREATIONS_PATH = "/api/v1/bridge/actor_creations";
  * protocol/actorSheet.ts.
  */
 export const ACTOR_SHEETS_PATH = "/api/v1/bridge/actor_sheets";
+
+/** Which hidden rooms the players' characters have seen. See finds/sightings.ts. */
+export const SIGHTINGS_PATH = "/api/v1/bridge/sightings";
 
 export interface BridgeSettings {
   serverUrl: string;
@@ -166,6 +175,15 @@ export function registerSettings(deps: RegisterSettingsDeps, g: Pick<FoundryGame
     type: Boolean,
     default: true,
     onChange: () => deps.onChange(),
+  });
+
+  // Not a setting anybody sets: which finds have been sent, by world. In this browser
+  // only, because in the world it would tell every player's console who has seen what.
+  g.settings.register(MODULE_ID, SETTINGS.sentFinds, {
+    scope: "client",
+    config: false,
+    type: Object,
+    default: {},
   });
 }
 
